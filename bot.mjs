@@ -30,6 +30,7 @@ const VOL_TARGET = 0.005; // hourly vol target for position sizing
 const MAX_TOTAL_EXPOSURE_PCT = 0.15; // combined correlated exposure cap
 const CONFIRM_TICKS = 2; // consecutive ticks before opening/flipping
 const STOP_COOLDOWN_MS = 8*3600e3; // no re-entry 8h after stop-loss
+const MAX_ENTRIES_PER_DAY = 2; // max new entries per UTC day (one per symbol)
 const FAST = 12, SLOW = 48;      // EMA hours
 
 function apiKey() {
@@ -88,14 +89,16 @@ function loadState() {
 function saveState(s) { writeFileSync(STATE_FILE, JSON.stringify(s, null, 1), { mode: 0o600 }); }
 
 let orderSeq = 0;
-function clientOrderId(symbol, side) {
-  // Tag carries the entry commit marker; pattern ^[A-Za-z0-9._:\-]{1,64}$
-  return `hz1:${COMMIT_TAG}:${symbol.split('-')[0]}:${side}:${Date.now().toString(36)}${(orderSeq++).toString(36)}`.slice(0, 64);
+function clientOrderId() {
+  // make.fun tagged-fill marker: mf1.<commit8>.<n> exactly; n is a
+  // millisecond timestamp plus a per-process sequence, unique across ticks.
+  const commit8 = String(COMMIT_TAG).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || 'dev';
+  return `mf1.${commit8}.${Date.now()}${String(orderSeq++).padStart(3, '0')}`;
 }
 
 async function placeOrder(symbol, side, notional, effect) {
   const body = {
-    client_order_id: clientOrderId(symbol, side),
+    client_order_id: clientOrderId(),
     symbol, asset_class: 'crypto', side, type: 'market', time_in_force: 'day',
     notional: notional.toFixed(2), position_effect: effect,
   };
@@ -119,7 +122,8 @@ export async function tick() {
   const now = new Date(); const today = now.toISOString().slice(0, 10); // UTC day, aligned with MPPM daily slices
   // Baseline = last tick equity before UTC rollover (closest to UTC midnight),
   // not first-tick equity after the gap; fresh start mid-day falls back to now.
-  if (state.day !== today) { state.dayStartEquity = (state.day && Number.isFinite(state.lastEquity)) ? state.lastEquity : equity; state.day = today; state.dayStartAt = now.toISOString(); }
+  if (state.day !== today) { state.dayStartEquity = (state.day && Number.isFinite(state.lastEquity)) ? state.lastEquity : equity; state.day = today; state.dayStartAt = now.toISOString(); state.entriesToday = 0; }
+  state.entriesToday ||= 0;
   state.lastEquity = equity; state.lastTickAt = now.toISOString();
   const nextUtcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   const dayPnlPct = state.dayStartEquity ? (equity - state.dayStartEquity) / state.dayStartEquity : 0;
@@ -151,11 +155,11 @@ export async function tick() {
     if (hardHalt && qty > 0) { await placeOrder(symbol,'sell',qty*sig.last,'close'); exposurePct = Math.max(0, exposurePct - qty * sig.last / equity); delete state.entries[symbol]; state.cooldownUntil[symbol] = nextUtcMidnight; state.confirm[symbol] = null; continue; }
     const confirmed = sig.action==='long' && (state.confirm[symbol]?.action==='long' ? ++state.confirm[symbol].n : (state.confirm[symbol]={action:'long',n:1},1)) >= CONFIRM_TICKS;
     if (sig.action !== 'long') state.confirm[symbol]=null;
-    if (sig.action === 'long' && qty <= 0 && confirmed && !softHalt && Date.now()>(state.cooldownUntil[symbol]||0)) {
+    if (sig.action === 'long' && qty <= 0 && confirmed && !softHalt && Date.now()>(state.cooldownUntil[symbol]||0) && state.entriesToday < MAX_ENTRIES_PER_DAY) {
       const volScale = Math.min(1, VOL_TARGET/Math.max(sig.vol||VOL_TARGET,1e-6));
       const notional = equity * Math.min(MAX_POSITION_PCT*volScale, Math.max(0, MAX_TOTAL_EXPOSURE_PCT-exposurePct));
       if (notional < equity*0.01) { console.log(`[${symbol}] exposure cap/vol sizing: skip $${notional.toFixed(0)}`); continue; }
-      await placeOrder(symbol, 'buy', notional, 'open'); exposurePct += notional/equity;
+      await placeOrder(symbol, 'buy', notional, 'open'); exposurePct += notional/equity; state.entriesToday++;
       state.entries[symbol] = { price: sig.last, at: new Date().toISOString() };
     } else if (sig.action === 'flat' && qty > 0) {
       await placeOrder(symbol, 'sell', qty * sig.last, 'close');

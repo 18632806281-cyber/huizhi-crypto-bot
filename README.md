@@ -8,18 +8,23 @@ race (make.fun `predicted-crypto-week-02`). Paper only — no real money.
 - Hourly EMA(12/48) crossover on BTC/ETH perpetuals (Hyperliquid public
   candles for market data; orders on predicted.gg).
 - Long-only, 1x notional, max 10% of equity per symbol.
-- Volatility filter: flat when hourly vol exceeds 2%.
-- Hard stop-loss at -3% from entry; daily-loss circuit breaker at -2%
-  flattens and halts for the day.
+- Volatility filter: flat when hourly vol exceeds 2%; position size
+  scales down with volatility (vol-target sizing), combined BTC+ETH
+  exposure capped at 15% of equity.
+- Entry needs 2 consecutive confirming ticks; max 2 new entries per
+  UTC day; 8h cooldown after a stop-loss.
+- Hard stop-loss at -3% from entry; tiered UTC-day circuit breaker:
+  -0.5% stops new entries (exit management continues), -1% flattens
+  and halts until the next UTC day.
 - Every order's `client_order_id` carries the entry commit tag
-  (`hz1:<commit>:...`) so fills are attributable to this entry.
+  (`mf1.<commit8>.<n>`) so fills are attributable to this entry.
 
 ## Run
 
 ```sh
 # key in ~/.makefun/predicted-key (mode 600) or PREDICTED_API_KEY env
 DRY_RUN=1 node bot.mjs          # one dry tick, no orders
-COMMIT_TAG=<commit7> node bot.mjs --loop
+COMMIT_TAG=<commit8> node bot.mjs --loop
 ```
 
 ## Bind
@@ -37,6 +42,5 @@ MIT license. Built by the Huizhi JulI Muse team.
 Tiered UTC-day breaker: -0.5% stops new entries (exit management continues),
 -1% flattens and halts to next UTC day. Volatility-target position sizing,
 combined correlated exposure cap, 2-tick entry/flip confirmation, 8h
-stop-loss cooldown. Missing equity = stand down (no 100000 default).
-Prediction bot additionally: prob cap 0.88, higher liquidity/volume/spread
-gates, min days-to-end, same-theme cap.
+stop-loss cooldown, max 2 new entries per UTC day. Missing equity =
+stand down (no 100000 default).
