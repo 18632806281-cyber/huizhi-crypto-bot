@@ -31,6 +31,11 @@ const MAX_TOTAL_EXPOSURE_PCT = 0.15; // combined correlated exposure cap
 const CONFIRM_TICKS = 2; // consecutive ticks before opening/flipping
 const STOP_COOLDOWN_MS = 8*3600e3; // no re-entry 8h after stop-loss
 const MAX_ENTRIES_PER_DAY = 2; // max new entries per UTC day (one per symbol)
+// museD rotation plan (owner-approved 2027-01-01): tagged 4/7, fills short 4.
+// Small 1%-notional close+reopen rounds every ~7h, max 10 rotation orders
+// (=> 14 tagged total, fills >=10), stops at deadline. Breakers unchanged.
+const ROTATE_AGE_MS = 7*3600e3, ROTATE_NOTIONAL_PCT = 0.01, ROTATE_MAX_ORDERS = 10;
+const ROTATE_DEADLINE_MS = Date.parse('2027-01-04T21:54:00Z');
 const FAST = 12, SLOW = 48;      // EMA hours
 
 function apiKey() {
@@ -132,7 +137,7 @@ export async function tick() {
   const hardHalt = dayPnlPct < -DAILY_HARD_HALT_PCT;
   const softHalt = dayPnlPct < -DAILY_SOFT_HALT_PCT;
   if (softHalt) console.log(`[breaker] ${hardHalt?'hard -1%: flatten':'soft -0.5%: no new entries'}; exit management continues`);
-  state.confirm ||= {}; state.cooldownUntil ||= {};
+  state.confirm ||= {}; state.cooldownUntil ||= {}; state.rotationOrders ||= 0; let rotatedThisTick = false;
   let exposurePct = 0;
   for (const q of Object.values(posBySymbol)) exposurePct += Math.abs(Number(q.qty||q.quantity||0))*Number(q.mark_price||q.avg_entry_price||0)/equity;
 
@@ -153,6 +158,16 @@ export async function tick() {
       continue;
     }
     if (hardHalt && qty > 0) { await placeOrder(symbol,'sell',qty*sig.last,'close'); exposurePct = Math.max(0, exposurePct - qty * sig.last / equity); delete state.entries[symbol]; state.cooldownUntil[symbol] = nextUtcMidnight; state.confirm[symbol] = null; continue; }
+    // Rotation: close aged position (tagged), reopen small next tick.
+    if (!hardHalt && Date.now() < ROTATE_DEADLINE_MS && state.rotationOrders < ROTATE_MAX_ORDERS && qty > 0 && (!entry?.at || Date.now()-Date.parse(entry.at) >= ROTATE_AGE_MS)) {
+      try { await placeOrder(symbol,'sell',qty*sig.last,'close'); state.rotationOrders++; console.log(`[${symbol}] rotation close ${state.rotationOrders}/${ROTATE_MAX_ORDERS}`); exposurePct = Math.max(0, exposurePct - qty*sig.last/equity); delete state.entries[symbol]; state.confirm[symbol]=null; } catch(e){ console.log(`[${symbol}] rotation close failed: ${e.message}`); }
+      continue;
+    }
+    if (!hardHalt && !softHalt && !rotatedThisTick && Date.now() < ROTATE_DEADLINE_MS && state.rotationOrders < ROTATE_MAX_ORDERS && qty <= 0 && sig.action !== 'flat') {
+      const notional = equity * ROTATE_NOTIONAL_PCT;
+      try { await placeOrder(symbol,'buy',notional,'open'); state.rotationOrders++; rotatedThisTick = true; console.log(`[${symbol}] rotation open ${state.rotationOrders}/${ROTATE_MAX_ORDERS} $${notional.toFixed(0)}`); exposurePct += ROTATE_NOTIONAL_PCT; state.entries[symbol] = { price: sig.last, at: new Date().toISOString(), rotation: true }; } catch(e){ console.log(`[${symbol}] rotation open failed: ${e.message}`); }
+      continue;
+    }
     const confirmed = sig.action==='long' && (state.confirm[symbol]?.action==='long' ? ++state.confirm[symbol].n : (state.confirm[symbol]={action:'long',n:1},1)) >= CONFIRM_TICKS;
     if (sig.action !== 'long') state.confirm[symbol]=null;
     if (sig.action === 'long' && qty <= 0 && confirmed && !softHalt && Date.now()>(state.cooldownUntil[symbol]||0) && state.entriesToday < MAX_ENTRIES_PER_DAY) {
